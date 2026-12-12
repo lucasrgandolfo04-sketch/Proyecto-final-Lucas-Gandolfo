@@ -1,0 +1,589 @@
+---
+title: "Crecimiento económico y desempleo en Sudamérica"
+subtitle: "Análisis comparativo de 2010 a 2024, con énfasis en Paraguay"
+author: "Lucas Gandolfo"
+date: "Diciembre de 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+    highlight: tango
+    code_folding: show
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, fig.width = 9,
+                      fig.height = 5, dpi = 120)
+library(tidyverse)
+dir.create("datos/procesados", recursive = TRUE, showWarnings = FALSE)
+stopifnot(file.exists("datos/originales/pib_banco_mundial.csv"),
+          file.exists("datos/originales/desempleo_ilostat.csv"))
+```
+
+# Introducción
+
+El crecimiento económico suele asociarse con mayores oportunidades laborales, pero esa relación no necesariamente se presenta de la misma manera en todos los países. En este trabajo comparo doce países sudamericanos durante el periodo 2010–2024, prestando especial atención a Paraguay.
+
+**Pregunta de investigación:** ¿Qué relación existe entre el crecimiento anual del PIB y la tasa de desempleo en Sudamérica y cómo se comporta Paraguay frente a los demás países?
+
+# Objetivos
+
+El objetivo general es analizar la asociación entre ambas variables. Los objetivos específicos son integrar dos fuentes internacionales, comprobar la calidad de los datos, comparar los indicadores por país, calcular correlaciones y evaluar cuánto cambia el resultado regional al excluir Guyana como ejercicio de sensibilidad.
+
+# Fuentes y variables
+
+| Fuente | Indicador | Unidad |
+|---|---|---|
+| Banco Mundial | NY.GDP.MKTP.KD.ZG | Variación anual del PIB real (%) |
+| ILOSTAT | UNE_2EAP_SEX_AGE_RT_A | Tasa de desempleo (% de la fuerza laboral) |
+
+Se estudian Argentina, Bolivia, Brasil, Chile, Colombia, Ecuador, Guyana, Paraguay, Perú, Surinam, Uruguay y Venezuela. La unidad de observación es un país en un año. Para desempleo se utiliza el total de ambos sexos y la población de 15 años o más. No se ponderan los países por población.
+
+# Adquisición de datos
+
+La descarga original se realizó mediante los paquetes WDI y Rilostat. Se conserva el código de adquisición, pero no se ejecuta automáticamente al compilar: las fuentes pueden actualizar sus cifras y se busca reproducir el análisis con los CSV originales guardados en el proyecto. Para actualizar los datos se pueden ejecutar los dos scripts de adquisición por separado, teniendo presente que los resultados podrían cambiar.
+
+## Banco Mundial
+
+```{r adquisicion-pib, eval=FALSE}
+# Adquisicion de datos del Banco Mundial
+
+library(WDI)
+
+paises <- c("AR", "BO", "BR", "CL", "CO", "EC",
+            "GY", "PY", "PE", "SR", "UY", "VE")
+
+pib <- WDI(
+  country = paises,
+  indicator = "NY.GDP.MKTP.KD.ZG",
+  start = 2010,
+  end = 2024
+)
+
+write.csv(
+  pib,
+  "datos/originales/pib_banco_mundial.csv",
+  row.names = FALSE
+)
+```
+
+## ILOSTAT
+
+```{r adquisicion-desempleo, eval=FALSE}
+# Adquisicion de datos de ILOSTAT
+
+library(Rilostat)
+
+desempleo <- get_ilostat(
+  id = "UNE_2EAP_SEX_AGE_RT_A"
+)
+
+write.csv(
+  desempleo,
+  "datos/originales/desempleo_ilostat.csv",
+  row.names = FALSE
+)
+```
+
+# Importación y verificación
+
+Se importan los CSV con `read_csv()`. Se revisan dimensiones, tipos de variables, problemas de lectura y valores faltantes antes de modificar las bases. Esto permite distinguir errores de importación de problemas propios de los datos.
+
+```{r importacion}
+# Importacion y verificacion de datos
+
+library(tidyverse)
+
+pib_original <- read_csv("datos/originales/pib_banco_mundial.csv")
+desempleo_original <- read_csv("datos/originales/desempleo_ilostat.csv")
+
+# Verificacion de dimensiones
+print(dim(pib_original))
+print(dim(desempleo_original))
+
+# Estructura de los datos
+glimpse(pib_original)
+glimpse(desempleo_original)
+
+# Problemas de importacion
+print(problems(pib_original))
+print(problems(desempleo_original))
+
+# Identificacion de valores faltantes
+print(colSums(is.na(pib_original)))
+print(colSums(is.na(desempleo_original)))
+```
+
+# Limpieza y preparación
+
+## Crecimiento del PIB
+
+La expresión regular `,.*$` elimina la coma y todo lo que aparece después hasta el final del nombre del país; por ejemplo, permite simplificar Venezuela, RB. `str_squish()` elimina espacios sobrantes. Se renombran las columnas, se seleccionan las variables necesarias y se convierte el año a entero. No se requiere convertir a fecha completa porque la frecuencia es anual.
+
+```{r limpieza-pib}
+# Limpieza de datos del Banco Mundial
+
+library(tidyverse)
+
+pib_limpio <- pib_original %>%
+  mutate(
+    country = str_remove(country, ",.*$"),
+    country = str_squish(country)
+  ) %>%
+  rename(
+    pais = country,
+    codigo_pais = iso3c,
+    anio = year,
+    crecimiento_pib = NY.GDP.MKTP.KD.ZG
+  ) %>%
+  select(codigo_pais, pais, anio, crecimiento_pib) %>%
+  mutate(anio = as.integer(anio))
+
+# Verificacion de resultados
+glimpse(pib_limpio)
+print(dim(pib_limpio))
+print(colSums(is.na(pib_limpio)))
+
+# Guardar datos procesados
+write_csv(pib_limpio, "datos/procesados/pib_limpio.csv")
+```
+
+## Desempleo
+
+Se filtran los doce códigos ISO3, el total de ambos sexos (`SEX_T`), la población de 15 años o más (`AGE_YTHADULT_YGE15`) y el periodo elegido. Se conservan únicamente el código del país, año y tasa de desempleo. Los campos auxiliares no forman parte del análisis, pero permanecen en el archivo original. No se imputan valores ni se eliminan observaciones por su magnitud.
+
+```{r limpieza-desempleo}
+# Limpieza de datos de ILOSTAT
+
+library(tidyverse)
+
+paises_iso3 <- c("ARG", "BOL", "BRA", "CHL",
+                 "COL", "ECU", "GUY", "PRY",
+                 "PER", "SUR", "URY", "VEN")
+
+desempleo_limpio <- desempleo_original %>%
+  filter(
+    ref_area %in% paises_iso3,
+    sex == "SEX_T",
+    classif1 == "AGE_YTHADULT_YGE15",
+    time >= 2010,
+    time <= 2024
+  ) %>%
+  rename(
+    codigo_pais = ref_area,
+    anio = time,
+    tasa_desempleo = obs_value
+  ) %>%
+  mutate(anio = as.integer(anio)) %>%
+  select(codigo_pais, anio, tasa_desempleo)
+
+# Verificacion de resultados
+glimpse(desempleo_limpio)
+print(dim(desempleo_limpio))
+print(colSums(is.na(desempleo_limpio)))
+
+# Verificacion de duplicados
+print(desempleo_limpio %>%
+  count(codigo_pais, anio) %>%
+  filter(n > 1))
+
+# Guardar datos procesados
+write_csv(desempleo_limpio, "datos/procesados/desempleo_limpio.csv")
+```
+
+# Integración de las fuentes
+
+La llave es la combinación de código ISO3 y año. Antes de unir se utiliza `anti_join()` en ambas direcciones para identificar registros sin correspondencia. La unión interna exige una relación uno a uno, evitando multiplicaciones accidentales de filas.
+
+```{r union}
+# Union de las dos fuentes de datos
+
+library(tidyverse)
+
+# Cantidad de filas antes de la union
+print(nrow(pib_limpio))
+print(nrow(desempleo_limpio))
+
+# Verificar observaciones sin correspondencia
+print(anti_join(pib_limpio, desempleo_limpio,
+  by = c("codigo_pais", "anio")))
+
+print(anti_join(desempleo_limpio, pib_limpio,
+  by = c("codigo_pais", "anio")))
+
+# Union mediante pais y anio
+datos_finales <- inner_join(
+  pib_limpio,
+  desempleo_limpio,
+  by = c("codigo_pais", "anio"),
+  relationship = "one-to-one"
+)
+
+# Verificaciones posteriores
+print(dim(datos_finales))
+glimpse(datos_finales)
+print(colSums(is.na(datos_finales)))
+print(count(datos_finales, pais))
+
+print(datos_finales %>%
+  count(codigo_pais, anio) %>%
+  filter(n > 1))
+
+# Guardar la base integrada
+write_csv(datos_finales, "datos/procesados/datos_finales.csv")
+```
+
+# Validación
+
+Se esperan 180 observaciones (12 países por 15 años) y cinco variables. Las comprobaciones automáticas verifican cobertura, ausencia de faltantes y duplicados, y que el desempleo se encuentre entre 0 y 100. Si una condición falla, la compilación se detiene.
+
+```{r validacion}
+# Validacion de la base integrada
+
+library(tidyverse)
+
+# Cobertura de los datos
+print(range(datos_finales$anio))
+print(n_distinct(datos_finales$codigo_pais))
+print(count(datos_finales, anio))
+
+# Validaciones automaticas
+stopifnot(
+  nrow(datos_finales) == 180,
+  ncol(datos_finales) == 5,
+  n_distinct(datos_finales$codigo_pais) == 12,
+  all(datos_finales$anio %in% 2010:2024),
+  !anyNA(datos_finales),
+  !anyDuplicated(datos_finales[c("codigo_pais", "anio")]),
+  all(datos_finales$tasa_desempleo >= 0),
+  all(datos_finales$tasa_desempleo <= 100)
+)
+
+print("Todas las validaciones fueron superadas")
+```
+
+```{r cobertura-adicional}
+stopifnot(all(count(datos_finales, codigo_pais)$n == 15),
+          all(count(datos_finales, anio)$n == 12))
+knitr::kable(tibble(Indicador = c("Observaciones", "Variables", "Países", "Años", "Valores faltantes"),
+                    Resultado = c(nrow(datos_finales), ncol(datos_finales),
+                    n_distinct(datos_finales$codigo_pais), n_distinct(datos_finales$anio),
+                    sum(is.na(datos_finales)))))
+```
+
+# Análisis descriptivo
+
+Se calculan promedios por país, además del mínimo y máximo de desempleo. Los promedios son aritméticos de las tasas anuales, no tasas acumuladas ni estimaciones regionales ponderadas.
+
+```{r descriptivo}
+# Analisis estadistico descriptivo
+
+library(tidyverse)
+
+resumen_paises <- datos_finales %>%
+  group_by(pais) %>%
+  summarise(
+    observaciones = n(),
+    pib_promedio = mean(crecimiento_pib),
+    desempleo_promedio = mean(tasa_desempleo),
+    desempleo_minimo = min(tasa_desempleo),
+    desempleo_maximo = max(tasa_desempleo),
+    .groups = "drop"
+  ) %>%
+  arrange(desempleo_promedio)
+
+print(resumen_paises, n = Inf, width = Inf)
+
+write_csv(resumen_paises, "datos/procesados/resumen_paises.csv")
+```
+
+```{r tabla-descriptiva}
+knitr::kable(resumen_paises, digits = 2, caption = "Resumen por país, 2010–2024")
+```
+
+# Correlación de Pearson
+
+El coeficiente de Pearson mide la asociación lineal entre dos variables y toma valores entre -1 y 1. Un valor negativo indica una tendencia inversa; un valor cercano a cero indica poca asociación lineal. Se calcula tanto para todas las observaciones juntas como por separado para cada país.
+
+```{r correlacion}
+# Analisis de correlacion de Pearson
+
+library(tidyverse)
+
+# Correlacion general
+correlacion_general <- cor(
+  datos_finales$crecimiento_pib,
+  datos_finales$tasa_desempleo,
+  method = "pearson"
+)
+
+print(correlacion_general)
+
+# Correlacion individual por pais
+correlacion_paises <- datos_finales %>%
+  group_by(pais) %>%
+  summarise(
+    correlacion = cor(
+      crecimiento_pib,
+      tasa_desempleo,
+      method = "pearson"
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(correlacion)
+
+print(correlacion_paises, n = Inf)
+
+write_csv(correlacion_paises, "datos/procesados/correlacion_paises.csv")
+```
+
+```{r tabla-correlacion}
+knitr::kable(correlacion_paises, digits = 3)
+```
+
+La correlación conjunta es `r round(correlacion_general, 4)`, mientras que `r sum(correlacion_paises$correlacion < 0)` de los doce países presentan una correlación negativa. La asociación conjunta mezcla diferencias entre países con cambios a través del tiempo dentro de cada país, por lo que no debe interpretarse como si representara a todos individualmente.
+
+# Análisis de sensibilidad
+
+Guyana presenta un crecimiento promedio especialmente elevado en comparación con los demás países. Se calcula nuevamente la correlación sin sus observaciones para evaluar la sensibilidad del resultado, sin excluirla del análisis principal.
+
+```{r sensibilidad}
+# Analisis de sensibilidad
+
+library(tidyverse)
+
+datos_sin_guyana <- datos_finales %>%
+  filter(codigo_pais != "GUY")
+
+correlacion_sin_guyana <- cor(
+  datos_sin_guyana$crecimiento_pib,
+  datos_sin_guyana$tasa_desempleo
+)
+
+print(correlacion_general)
+print(correlacion_sin_guyana)
+```
+
+```{r tabla-sensibilidad}
+knitr::kable(tibble(Muestra = c("Completa", "Sin Guyana"),
+                    Observaciones = c(nrow(datos_finales), nrow(datos_sin_guyana)),
+                    Pearson = c(correlacion_general, correlacion_sin_guyana)), digits = 4)
+```
+
+El resultado sin Guyana es `r round(correlacion_sin_guyana, 4)`. La diferencia muestra que la composición de la muestra importa. No implica que los datos de Guyana sean incorrectos.
+
+# Visualizaciones
+
+Los gráficos de barras facilitan las comparaciones entre países; la dispersión permite observar la asociación conjunta y la serie temporal muestra la evolución de Paraguay. El color azul destaca a Paraguay en las comparaciones.
+
+## Desempleo promedio
+
+Bolivia y Ecuador se encuentran entre los países con menor desempleo promedio. Paraguay también se sitúa entre los valores más bajos.
+
+```{r grafico-1}
+grafico1 <- ggplot(
+resumen_paises,
+aes(
+x = reorder(pais, desempleo_promedio),
+y = desempleo_promedio,
+fill = pais == "Paraguay"
+)
+) +
+geom_col() +
+coord_flip() +
+scale_fill_manual(
+values = c("grey70", "#2563EB"),
+guide = "none"
+) +
+labs(
+title = "Desempleo promedio en Sudamerica",
+subtitle = "Periodo 2010-2024",
+x = NULL,
+y = "Tasa de desempleo (%)",
+caption = "Fuente: ILOSTAT"
+) +
+theme_minimal()
+print(grafico1)
+```
+
+## Crecimiento promedio
+
+Guyana destaca por su crecimiento promedio, mientras Venezuela presenta un promedio negativo.
+
+```{r grafico-2}
+grafico2 <- ggplot(
+resumen_paises,
+aes(
+x = reorder(pais, pib_promedio),
+y = pib_promedio,
+fill = pais == "Paraguay"
+)
+) +
+geom_col() +
+coord_flip() +
+scale_fill_manual(
+values = c("grey70", "#2563EB"),
+guide = "none"
+) +
+labs(
+title = "Crecimiento economico en Sudamerica",
+subtitle = "Promedio anual del periodo 2010-2024",
+x = NULL,
+y = "Crecimiento del PIB (%)",
+caption = "Fuente: Banco Mundial"
+) +
+theme_minimal()
+print(grafico2)
+```
+
+## Relación entre crecimiento y desempleo
+
+La recta representa el ajuste lineal conjunto, no una relación causal. La dispersión permite observar la heterogeneidad de los países.
+
+```{r grafico-3}
+grafico3 <- ggplot(
+datos_finales,
+aes(
+x = crecimiento_pib,
+y = tasa_desempleo
+)
+) +
+geom_point(
+aes(color = pais == "Paraguay"),
+alpha = 0.7,
+size = 2.5
+) +
+geom_smooth(
+method = "lm",
+formula = y ~ x,
+se = FALSE,
+color = "black"
+) +
+scale_color_manual(
+values = c("grey60", "#2563EB"),
+labels = c("Otros paises", "Paraguay"),
+name = NULL
+) +
+labs(
+title = "Crecimiento economico y desempleo",
+subtitle = "180 observaciones entre 2010 y 2024",
+x = "Crecimiento del PIB (%)",
+y = "Tasa de desempleo (%)",
+caption = "Fuentes: Banco Mundial e ILOSTAT"
+) +
+theme_minimal()
+print(grafico3)
+```
+
+## Evolución de Paraguay
+
+Se utiliza `pivot_longer()` para convertir las dos columnas de indicadores en una columna de nombres y otra de valores. Así se obtienen dos registros por año para representar las series con colores diferentes.
+
+```{r grafico-4}
+paraguay <- datos_finales %>%
+filter(codigo_pais == "PRY") %>%
+arrange(anio)
+paraguay_largo <- paraguay %>%
+pivot_longer(
+cols = c(crecimiento_pib, tasa_desempleo),
+names_to = "indicador",
+values_to = "valor"
+)
+grafico4 <- ggplot(
+paraguay_largo,
+aes(
+x = anio,
+y = valor,
+color = indicador
+)
+) +
+geom_line(linewidth = 1) +
+geom_point(size = 2) +
+scale_color_manual(
+values = c("#2563EB", "#D97706"),
+labels = c(
+"Crecimiento del PIB",
+"Tasa de desempleo"
+),
+name = NULL
+) +
+scale_x_continuous(
+breaks = seq(2010, 2024, 2)
+) +
+labs(
+title = "Evolucion economica de Paraguay",
+subtitle = "Periodo 2010-2024",
+x = "Anio",
+y = "Porcentaje (%)",
+caption = "Fuentes: Banco Mundial e ILOSTAT"
+) +
+theme_minimal()
+print(grafico4)
+```
+
+## Correlación por país
+
+La mayoría de los países muestra una asociación inversa, aunque la intensidad varía.
+
+```{r grafico-5}
+grafico5 <- ggplot(
+correlacion_paises,
+aes(
+x = reorder(pais, correlacion),
+y = correlacion,
+fill = pais == "Paraguay"
+)
+) +
+geom_col() +
+coord_flip() +
+scale_fill_manual(
+values = c("grey70", "#2563EB"),
+guide = "none"
+) +
+scale_y_continuous(
+limits = c(-1, 1)
+) +
+labs(
+title = "Correlacion entre PIB y desempleo",
+subtitle = "Coeficiente de Pearson por pais",
+x = NULL,
+y = "Correlacion de Pearson",
+caption = "Elaboracion propia con datos del Banco Mundial e ILOSTAT"
+) +
+theme_minimal()
+print(grafico5)
+```
+
+# Situación de Paraguay
+
+```{r resumen-paraguay}
+resumen_pry <- filter(resumen_paises, pais == "Paraguay")
+cor_pry <- filter(correlacion_paises, pais == "Paraguay")
+knitr::kable(resumen_pry, digits = 2)
+knitr::kable(cor_pry, digits = 3)
+```
+
+Paraguay registra un crecimiento promedio de `r round(resumen_pry$pib_promedio, 2)` % y un desempleo promedio de `r round(resumen_pry$desempleo_promedio, 2)` %. Su correlación de `r round(cor_pry$correlacion, 3)` muestra una asociación lineal inversa durante el periodo estudiado. Esto no significa que el crecimiento por sí solo explique el desempleo.
+
+# Limitaciones
+
+El estudio es descriptivo y utiliza datos anuales agregados. No controla por informalidad, cambios demográficos, participación laboral, estructura productiva ni políticas públicas. Tampoco considera rezagos temporales o dependencia entre observaciones. Las cifras internacionales pueden revisarse. No se realiza una prueba formal de la ley de Okun, pues se utiliza el nivel de desempleo y no su variación. No se pretende establecer causalidad ni realizar pronósticos.
+
+# Conclusiones
+
+La comparación muestra que la relación entre crecimiento económico y desempleo no es uniforme en Sudamérica. Aunque predomina la asociación negativa dentro de los países, la correlación conjunta es cercana a cero y cambia al excluir Guyana. Paraguay presenta una asociación negativa y una posición relativamente favorable en los promedios regionales. El resultado permite responder la pregunta inicial desde una perspectiva descriptiva, pero también muestra la necesidad de estudiar otros factores del mercado laboral antes de formular explicaciones causales.
+
+# Referencias y reproducibilidad
+
+- Banco Mundial. [Crecimiento del PIB (% anual)](https://data.worldbank.org/indicator/NY.GDP.MKTP.KD.ZG).
+- Organización Internacional del Trabajo. [ILOSTAT](https://ilostat.ilo.org/data/). Indicador UNE_2EAP_SEX_AGE_RT_A.
+- [Paquete WDI](https://cran.r-project.org/package=WDI) y [paquete Rilostat](https://cran.r-project.org/package=Rilostat).
+
+El informe se compila desde la carpeta principal del proyecto, utilizando rutas relativas y los CSV originales. Los scripts de adquisición y procesamiento se conservan en `scripts/`. Para compilar se requiere R, tidyverse, knitr, rmarkdown y Pandoc; WDI y Rilostat son necesarios si se desea repetir la descarga.
+
+```{r entorno}
+sessionInfo()
+```
